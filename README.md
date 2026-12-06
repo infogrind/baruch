@@ -6,9 +6,8 @@ time and backed up by hand.
 Baruch was Jeremiah's scribe, who wrote the burned scroll out again (Jeremiah
 36).
 
-> **Status:** v0.2.0, not released yet; it hasn't been used on the real NAS
-> yet. The full specification is [`docs/spec.md`](docs/spec.md), which wins if
-> the two disagree.
+> **Status:** released and in use on the real NAS. The full specification is
+> [`docs/spec.md`](docs/spec.md), which wins if the two disagree.
 
 ![baruch run on a docked drive, then baruch status](docs/demo.gif)
 

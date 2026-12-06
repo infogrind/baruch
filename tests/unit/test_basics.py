@@ -113,6 +113,21 @@ def test_config_problems(tmp_path, rules, problem):
     assert problem in str(e.value)
 
 
+@pytest.mark.parametrize(
+    "text, problem",
+    [
+        # YAML reads `{ None }` as a key "None" with no value.
+        ("drives:\n  X: { None }\n", "drives: X: unknown key 'None'"),
+        ("drives:\n  X: { reserve: 5%, pin: 1 }\n", "drives: X: unknown key 'pin'"),
+        ("drive:\n  X: {}\n", "unknown top-level key 'drive'"),
+    ],
+)
+def test_config_unknown_keys(tmp_path, text, problem):
+    with pytest.raises(ConfigError) as e:
+        load(write(tmp_path, text))
+    assert problem in str(e.value)
+
+
 @pytest.mark.parametrize("pattern", [".backup-*", ".baruch", "lost*", "tv"])
 def test_excludes_may_not_hide_baruchs_own_names(tmp_path, pattern):
     text = (

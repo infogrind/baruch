@@ -79,6 +79,10 @@ def load(path: Path) -> Config:
     except yaml.YAMLError as e:
         raise ConfigError([f"{path}: not valid YAML: {e}"]) from None
     problems: list[str] = []
+    if not isinstance(doc, dict):
+        raise ConfigError([f"{path}: expected settings, drives and rules"])
+    for key in sorted(set(doc) - {"settings", "drives", "rules"}, key=str):
+        problems.append(f"unknown top-level key {key!r}")
     settings = _settings(doc.get("settings") or {}, problems)
     drives = _drives(doc.get("drives") or {}, problems)
     rules = _rules(doc.get("rules") or [], problems)
@@ -122,6 +126,8 @@ def _drives(raw: dict, problems: list[str]) -> dict[str, DriveConf]:
         if entry is not None and not isinstance(entry, dict):
             problems.append(f"drives: {name}: expected {{ reserve: … }}, got {entry!r}")
             continue
+        for key in sorted(set(entry or {}) - {"reserve"}, key=str):
+            problems.append(f"drives: {name}: unknown key {key!r}")
         reserve = (entry or {}).get("reserve", "0%")
         conf = DriveConf(str(name))
         try:

@@ -643,8 +643,9 @@ details live only in the configuration.
     ignored; inside a unit folder that `prune` removes, they go with it.
 
     `baruch config check` validates the configuration without a drive: the
-    rules of requirements 5, 9 and 10, sources exist and have markers, and no exclude
-    matches `.backup-source`, `.baruch`, `lost+found` or a rule name.
+    rules of requirements 5, 9 and 10, no unknown keys, sources exist and have
+    markers, and no exclude matches `.backup-source`, `.baruch`, `lost+found`
+    or a rule name.
 
     **Config changes** take effect on the next run, through the same rules:
 
