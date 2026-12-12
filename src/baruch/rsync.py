@@ -122,7 +122,11 @@ def classify(code: int, err: str) -> UnitResult:
         raise RsyncError(f"rsync failed (exit {code}):\n" + "\n".join(lines))
     vanished = [line for line in lines if line.startswith("file has vanished")]
     vanished += [line for line in messages if "No such file or directory" in line]
-    unreadable = [line for line in messages if line not in vanished]
-    if unreadable:
-        return UnitResult(ERRORS, unreadable)
+    # Anything else is an error, also without the `rsync:` prefix ("ERROR: X
+    # failed verification"). A WARNING was retried: if that failed, an ERROR
+    # follows.
+    known = ("rsync error:", "rsync warning:", "WARNING:")
+    other = [x for x in lines if x not in vanished and not x.startswith(known)]
+    if other or not vanished:
+        return UnitResult(ERRORS, other or lines)
     return UnitResult(OK, ["files vanished during copying:", *vanished])

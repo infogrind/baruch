@@ -45,6 +45,10 @@ class Item:
     # drives (with when each was last seen) and whether the NAS has them.
     elsewhere: dict[str, datetime | None] = field(default_factory=dict)
     on_nas: bool = False
+    # The unit its place on the drive stands for, also if the data is
+    # unexplained: restore.sh knows from it where the data would go.
+    place: str | None = None
+    unreadable: bool = False  # prune would remove it, but can't read all of it
 
 
 def unit_path(unit: str) -> str:
@@ -140,7 +144,7 @@ def classify(
             nu = scan.units.get(folder)
             on_nas = nu is not None and (folder != FILES_UNIT or bool(nu.entries))
             home = reg.homes.get(unit)
-            item = Item(unit, "", "", du.size, len(files), unit=unit)
+            item = Item(unit, "", "", du.size, len(files), unit=unit, place=unit)
             rec = records.get(unit)
             item.in_progress = rec is not None and rec.result == IN_PROGRESS
 
@@ -160,6 +164,11 @@ def classify(
             else:
                 item.kind, item.home = MOVED, home
                 item.action, item.reason = _release(unit, home, rec, reg, caches)
+            broken = du.unreadable or (du.errors[0][1] if du.errors else None)
+            if item.action == PRUNE and broken:
+                # What's in there is unknown, so "files only here" is too.
+                item.action, item.unreadable = HOLD, True
+                item.reason += f", but it can't be read on the drive ({broken})"
 
             only = {}
             for rel, e in files.items():
@@ -212,5 +221,10 @@ def _release(
 
 def for_restore(items: list[Item]) -> list[Item]:
     """Stale units restore.sh restores in its second pass: those `prune`
-    would hold, unless the sync here didn't finish."""
-    return [i for i in items if i.action == HOLD and i.unit and not i.in_progress]
+    would hold, unless the sync here didn't finish or it's held only because
+    it can't be read."""
+    return [
+        i
+        for i in items
+        if i.action == HOLD and i.unit and not i.in_progress and not i.unreadable
+    ]

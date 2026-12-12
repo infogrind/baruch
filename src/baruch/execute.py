@@ -14,6 +14,7 @@ import contextlib
 import os
 import shutil
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,7 +23,7 @@ from baruch.cache import DriveCache
 from baruch.drives import BARUCH_DIR, Docked, still_there
 from baruch.records import ERRORS, IN_PROGRESS, OK, Record
 from baruch.rsync import DriveError, DriveGone, classify, run_rsync
-from baruch.scan import FILES_UNIT, UnitScan, scan_unit
+from baruch.scan import FILES_UNIT, UnitScan, excluded, scan_unit
 
 
 class UnsafePath(DriveError):
@@ -80,6 +81,28 @@ def _check_inside(root: Path, rel: str) -> Path:
     return root.joinpath(*parts)
 
 
+def _remove(remove: Callable, path: Path) -> None:
+    """Delete one entry. A read-only folder around it (copied with that mode
+    from the NAS) is made writable just for that."""
+    try:
+        remove(path)
+    except PermissionError:
+        folder = path.parent
+        mode = stat.S_IMODE(os.lstat(folder).st_mode)
+        os.chmod(folder, mode | stat.S_IRWXU)
+        try:
+            remove(path)
+        finally:
+            os.chmod(folder, mode)
+
+
+def _retry_remove(remove: Callable, path: str, error: BaseException) -> None:
+    """For rmtree: only failed deletions are tried again, not failed listings."""
+    if remove not in (os.unlink, os.rmdir) or not isinstance(error, PermissionError):
+        raise error
+    _remove(remove, Path(path))
+
+
 def delete_entries(root: Path, rels: list[str]) -> None:
     """Files and links first, then folders deepest first. A folder that still
     holds something Baruch keeps stays."""
@@ -93,23 +116,25 @@ def delete_entries(root: Path, rels: list[str]) -> None:
         if stat.S_ISDIR(st.st_mode):
             dirs.append(p)
         else:
-            p.unlink()
+            _remove(os.unlink, p)
     for p in sorted(dirs, key=lambda d: len(d.parts), reverse=True):
         with contextlib.suppress(OSError):
-            p.rmdir()
+            _remove(os.rmdir, p)
 
 
-def remove_unit(rule_root: Path, folder: str) -> None:
+def remove_unit(rule_root: Path, folder: str, exclude: list[str]) -> None:
     """All of a unit's data on a drive (prune). Symlinks are removed as links,
-    never followed."""
+    never followed. Excluded names next to `(files)` are left alone."""
     if folder == FILES_UNIT:
         try:
             items = list(os.scandir(rule_root))
         except FileNotFoundError:
             return
         for item in items:
-            if not item.is_dir(follow_symlinks=False):
-                os.unlink(item.path)
+            if not item.is_dir(follow_symlinks=False) and not excluded(
+                item.name, exclude
+            ):
+                _remove(os.unlink, Path(item.path))
         return
     p = _check_inside(rule_root.parent, f"{rule_root.name}/{folder}")
     try:
@@ -117,9 +142,10 @@ def remove_unit(rule_root: Path, folder: str) -> None:
     except FileNotFoundError:
         return
     if stat.S_ISDIR(st.st_mode):
-        shutil.rmtree(p)  # rmtree removes symlinks inside as links
+        # rmtree removes symlinks inside as links
+        shutil.rmtree(p, onexc=_retry_remove)
     else:
-        p.unlink()
+        _remove(os.unlink, p)
 
 
 def start_unit(state: DriveState, unit: str, now) -> Record:

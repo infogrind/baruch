@@ -13,7 +13,7 @@ import yaml
 
 from baruch.sizes import FormatError, parse_duration, parse_share, parse_size
 
-RULE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+NAME = re.compile(r"[A-Za-z0-9_-]+")
 MARKER = ".backup-source"
 
 
@@ -76,7 +76,7 @@ def load(path: Path) -> Config:
         doc = yaml.safe_load(path.read_text()) or {}
     except FileNotFoundError:
         raise ConfigError([f"No configuration at {path}."]) from None
-    except yaml.YAMLError as e:
+    except (yaml.YAMLError, UnicodeDecodeError) as e:
         raise ConfigError([f"{path}: not valid YAML: {e}"]) from None
     problems: list[str] = []
     if not isinstance(doc, dict):
@@ -94,8 +94,21 @@ def load(path: Path) -> Config:
 
 def _settings(raw: dict, problems: list[str]) -> Settings:
     s = Settings()
+    if not isinstance(raw, dict):
+        problems.append("settings: expected one line per setting, e.g. exclude: []")
+        return s
+    exclude = raw.get("exclude") or []
+    if isinstance(exclude, list):
+        s.exclude = [str(x) for x in exclude]
+    else:
+        problems.append("settings: exclude must be a list, e.g. exclude: ['*.tmp']")
+    for pattern in s.exclude:
+        if "/" in pattern:
+            problems.append(
+                f"settings: exclude {pattern!r} never matches: patterns are compared "
+                "with single file and folder names, not with paths"
+            )
     try:
-        s.exclude = [str(x) for x in raw.get("exclude", [])]
         if "stale_after" in raw:
             s.stale_after = parse_duration(raw["stale_after"])
         for key in ("warn_changed_files", "warn_changed_bytes", "warn_unit_loss"):
@@ -110,7 +123,7 @@ def _settings(raw: dict, problems: list[str]) -> Settings:
         "warn_changed_bytes",
         "warn_unit_loss",
     }
-    for key in sorted(unknown):
+    for key in sorted(unknown, key=str):
         problems.append(f"settings: unknown key {key!r}")
     return s
 
@@ -123,6 +136,8 @@ def _drives(raw: dict, problems: list[str]) -> dict[str, DriveConf]:
         )
         return out
     for name, entry in raw.items():
+        if not NAME.fullmatch(str(name)):
+            problems.append(f"drives: {name!r}: names may only use A-Z a-z 0-9 _ -")
         if entry is not None and not isinstance(entry, dict):
             problems.append(f"drives: {name}: expected {{ reserve: … }}, got {entry!r}")
             continue
@@ -151,7 +166,7 @@ def _rules(raw: list, problems: list[str]) -> list[Rule]:
             problems.append(f"rule {entry!r}: expected name, source and drives")
             continue
         name = str(entry.get("name", ""))
-        if not RULE_NAME.fullmatch(name):
+        if not NAME.fullmatch(name):
             problems.append(
                 f"rule {name!r}: names may only use A-Z a-z 0-9 _ - (it's also the "
                 "folder name on each drive)"
@@ -174,7 +189,7 @@ def _rules(raw: list, problems: list[str]) -> list[Rule]:
         for d in sorted({d for d in listed if listed.count(d) > 1}):
             problems.append(f"rule {name!r}: drive {d} is listed twice")
         unknown = set(entry) - {"name", "source", "drives"}
-        for key in sorted(unknown):
+        for key in sorted(unknown, key=str):
             problems.append(f"rule {name!r}: unknown key {key!r}")
         rules.append(Rule(name, Path(str(entry["source"])), listed))
     names = [r.name for r in rules]

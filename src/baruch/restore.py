@@ -105,6 +105,13 @@ recorded() {
     [ -n "$RECORDS_OK" ] || return 1
     K=$1 awk 'index($0, ENVIRON["K"] ": {") == 1 {f=1} END {exit !f}' "$RECORDS"
 }
+has_data() {  # rule, folder: the drive holds something of the unit
+    if [ "$2" = "(files)" ]; then
+        [ -n "$(find "$DRIVE/$1" -mindepth 1 -maxdepth 1 ! -type d 2>/dev/null | head -n 1)" ]
+    else
+        [ -d "$DRIVE/$1/$2" ]
+    fi
+}
 synced() {
     K=$1 awk 'index($0, ENVIRON["K"] ": {") == 1 {sub(/.*synced: /, ""); sub(/,.*/, ""); print}' "$RECORDS" 2>/dev/null
 }
@@ -146,29 +153,49 @@ copy() {  # source on the drive, target on the NAS, [files-unit]
         FAILED=$((FAILED + 1))
     fi
 }
+quote() {  # safe to paste into a shell
+    printf "'%s'" "$(printf '%s' "$1" | LC_ALL=C sed "s/'/'\\\\''/g")"
+}
 by_hand() {  # source, target, files-unit
-    if [ -n "${3:-}" ]; then
-        echo "     by hand: $RSYNC -aH --exclude='/*/' --exclude=/.backup-source '$1' '$2'"
+    opts=
+    if [ -n "${3:-}" ]; then opts=" --exclude='/*/' --exclude=/.backup-source"; fi
+    printf '     by hand: %s -aH%s %s %s\n' "$RSYNC" "$opts" "$(quote "$1")" "$(quote "$2")"
+}
+paths() {  # rule folder source: sets src, dst and files
+    if [ "$2" = "(files)" ]; then
+        src="$DRIVE/$1/"; dst="$3/"; files=yes
     else
-        echo "     by hand: $RSYNC -aH '$1' '$2'"
+        src="$DRIVE/$1/$2/"; dst="$3/$2/"; files=
     fi
 }
 unit() {  # kind key name rule folder source [reason]
     kind=$1; key=$(printf '%b' "$2"); name=$(printf '%b' "$3"); rule=$(printf '%b' "$4")
     folder=$(printf '%b' "$5"); source=$(printf '%b' "$6"); reason=${7:-}
-    if [ "$folder" = "(files)" ]; then
-        src="$DRIVE/$rule/"; dst="$source/"; files=yes
-    else
-        src="$DRIVE/$rule/$folder/"; dst="$source/$folder/"; files=
-    fi
-    if [ ! -e "$DRIVE/$rule" ]; then return 0; fi
+    paths "$rule" "$folder" "$source"
     if [ "$kind" = stale ] && [ -z "$STALE" ]; then
         echo "-- $name: second pass (--stale): $reason"
         LISTED=$((LISTED + 1)); return 0
     fi
     if [ "$kind" = home ] && [ -n "$STALE" ]; then return 0; fi
-    if ! finished "$key"; then
-        if recorded "$key"; then
+    if ! has_data "$rule" "$folder"; then
+        # Without a record it was never copied here: nothing to tell.
+        if finished "$key"; then
+            echo "!! $name: has a record, but its data isn't on the drive"
+            FAILED=$((FAILED + 1))
+        elif recorded "$key"; then
+            echo "-- $name: not restored: its first sync didn't finish, no data here"
+            LISTED=$((LISTED + 1))
+        fi
+        return 0
+    fi
+    why=
+    if recorded "$key"; then
+        if ! finished "$key"; then why=incomplete; fi
+    elif [ "$kind" = home ] || [ -z "$RECORDS_OK" ]; then
+        why="no record"
+    fi
+    if [ -n "$why" ]; then
+        if [ "$why" = incomplete ]; then
             echo "-- $name: not restored: its last sync didn't finish; an older"
             echo "   complete copy may be on another drive"
         else
@@ -179,11 +206,16 @@ unit() {  # kind key name rule folder source [reason]
         LISTED=$((LISTED + 1)); return 0
     fi
     if ! target_ok "$source"; then FAILED=$((FAILED + 1)); return 0; fi
-    echo "== $name (synced $(synced "$key")) -> $dst ${reason:+($reason)}"
+    when=$(synced "$key")
+    echo "== $name (${when:+synced }${when:-no record}) -> $dst ${reason:+($reason)}"
     copy "$src" "$dst" "$files"
 }
-note() {  # path reason
+note() {  # path reason [rule folder source]
     echo "-- $(printf '%b' "$1"): not restored: $2"
+    if [ $# -gt 2 ]; then
+        paths "$(printf '%b' "$3")" "$(printf '%b' "$4")" "$(printf '%b' "$5")"
+        by_hand "$src" "$dst" "$files"
+    fi
     LISTED=$((LISTED + 1))
 }
 
@@ -237,10 +269,11 @@ def script(
     """`home_units`: units whose home is this drive; `items`: its stale and
     unexplained data, as `stale.classify` sees it now."""
     rules = {r.name: r for r in config.rules}
+    gone = {i.unit for i in items if i.kind == stale.GONE}  # listed, not restored
     second = {i.unit: i for i in stale.for_restore(items) if i.unit}
     lines = [HEADER.replace("__DRIVE__", drive).replace("__WHEN__", show(now))]
     for rule in order(config, own_files):
-        for u in sorted(home_units):
+        for u in sorted(set(home_units) - gone):
             if u.split("/", 1)[0] == rule.name:
                 lines.append(_unit_line("home", u, rule, ""))
     for rule in order(config, own_files):
@@ -251,9 +284,11 @@ def script(
     for item in items:
         if item.unit in second:
             continue
-        if item.unit and item.unit.split("/", 1)[0] not in rules:
-            continue
-        lines.append(f"note {fmt(item.path)} {shlex.quote(item.reason)}\n")
+        line = f"note {fmt(item.path)} {shlex.quote(item.reason)}"
+        if item.place:  # otherwise there's no telling where it would go
+            name, folder = item.place.split("/", 1)
+            line += f" {fmt(name)} {fmt(folder)} {fmt(str(rules[name].source))}"
+        lines.append(line + "\n")
     lines.append(FOOTER)
     markers: dict[str, str] = {}  # real path -> as configured
     for rule in config.rules:  # once each, also for rules that share a source

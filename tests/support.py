@@ -280,7 +280,7 @@ def explained(rule: str, inner: str, output: str) -> bool:
     after = output.split(unit, 1)[1][:3000]
     if "excluded names" in after or "Baruch's own state" in after:
         return True
-    m = re.search(re.escape(unit) + r":[^\n]*?(\d+) files only here", output)
+    m = re.search(re.escape(unit) + r":[^\n]*?(\d+) files? only here", output)
     return bool(m and int(m.group(1)) > 0)
 
 

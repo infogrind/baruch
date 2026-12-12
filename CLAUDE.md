@@ -78,7 +78,7 @@ proposing designs.
 - Release: tag, then publish to `infogrind/homebrew-tap` with `pythonformula`.
   The formula has two hand-added lines, `depends_on "rsync"` and
   `depends_on "libyaml"` (for PyYAML, required by `brew audit`);
-  `pythonformula` keeps them. Released: v0.1.0. NAS: `brew tap infogrind/tap && brew install baruch`.
+  `pythonformula` keeps them. NAS: `brew tap infogrind/tap && brew install baruch`.
 - Dev version on the NAS: `uv tool install --force git+https://github.com/infogrind/baruch@<branch>`.
 
 ## Testing
