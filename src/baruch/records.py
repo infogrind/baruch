@@ -72,7 +72,8 @@ def _time(text: str) -> datetime | None:
 
 def parse(text: str) -> dict[str, Record]:
     out: dict[str, Record] = {}
-    for n, raw in enumerate(text.splitlines(), 1):
+    # Not splitlines(): it also splits at characters a name may contain (U+2028).
+    for n, raw in enumerate(text.split("\n"), 1):
         if not raw.strip() or raw.startswith("#"):
             continue
         m = _LINE.fullmatch(raw)

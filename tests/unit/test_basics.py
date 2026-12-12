@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from baruch import names
+from baruch import names, rsync
 from baruch.config import ConfigError, describe, load
 from baruch.records import OK
 from baruch.registry import Drive, Registry, RegistryError, dump, parse
@@ -191,3 +191,13 @@ def test_rsync_messages_are_classified():
         classify(11, "rsync: write failed on /d/a: No space left on device (28)")
     with pytest.raises(KeyboardInterrupt):
         classify(20, "rsync error: received SIGINT")
+
+
+def test_a_failed_checksum_is_an_error_not_a_vanished_file():
+    trailer = "rsync error: some files/attrs were not transferred (code 23)"
+    failed = "ERROR: Wire/a.mkv failed verification -- update discarded."
+    vanished = 'file has vanished: "/volume1/tv/Wire/b.mkv"'
+
+    for lines in ([failed, trailer], [vanished, failed, trailer], [trailer]):
+        assert rsync.classify(23, "\n".join(lines)).result == "errors"
+    assert rsync.classify(24, vanished).result == "ok"

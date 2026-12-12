@@ -10,7 +10,12 @@ from pathlib import Path
 from baruch import commands, style
 from baruch.commands import Fail
 from baruch.context import Context
+from baruch.records import RecordsError
+from baruch.rsync import DriveError, DriveGone, RsyncError
 from baruch.style import Line
+
+# Problems outside Baruch that can come up anywhere: a message, no traceback.
+EXPECTED = (DriveGone, DriveError, RsyncError, RecordsError, OSError)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -90,13 +95,13 @@ def main(argv: list[str], ctx: Context) -> int:
             ctx.stdout.write("\n")
         ctx.stdout.write(st.paint(Line("Interrupted.", style.FAIL)) + "\n")
         return 130
-    except Fail as e:
+    except (Fail, *EXPECTED) as e:
         first, _, rest = str(e).partition("\n")
         st = style.for_stream(ctx.stdout)
         ctx.stdout.write(st.paint(Line(first, style.FAIL)) + "\n")
         if rest:
             ctx.stdout.write(rest + "\n")
-        return e.code
+        return e.code if isinstance(e, Fail) else 1
     finally:
         for store in ctx.locks:
             store.unlock()

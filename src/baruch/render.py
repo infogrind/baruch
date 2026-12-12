@@ -205,14 +205,15 @@ def deletion_lines(plan: Plan) -> list[str]:
     total = 0
     for op in plan.ops:
         own, excl, new = set(op.own), set(op.excluded), set(op.new)
-        plain = [
-            r for r in op.delete if r not in own and r not in excl and r not in new
-        ]
+        plain = [r for r in op.delete if r not in own and r not in excl]
         if not (plain or excl or own & set(op.delete)):
             continue
         lines: list[str] = [unit(f"  {names.display(op.unit)}", "")]
         for rel in plain:
-            note = "    replaced in the same folder" if _replaced(op, rel) else ""
+            if rel in new:  # e.g. a file that is a folder now
+                note = "    replaced by another type of entry"
+            else:
+                note = "    replaced in the same folder" if _replaced(op, rel) else ""
             lines.append(item("    ", "-", _inner(op, rel) + note))
         if excl:
             lines.append(f"    {len(excl)} excluded names, listed in the plan file")

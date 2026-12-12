@@ -148,7 +148,7 @@ def scan_tree(
         if excluded(item.name, exclude):
             continue
         try:
-            st = _lstat(item)
+            entry = _entry(_lstat(item), item.path)
         except OSError as e:
             # Unknown whether it's a folder or a file: never gone, never
             # orphaned, nothing of that name deleted on the drive.
@@ -158,7 +158,6 @@ def scan_tree(
             out.units[item.name] = unit
             files_unit.errors.append((item.name, msg))
             continue
-        entry = _entry(st, item.path)
         if entry is None:
             out.special += 1
         elif entry.kind == DIR and item.name == FILES_UNIT:
@@ -204,11 +203,10 @@ def _walk(
             continue
         child = f"{rel}/{item.name}"
         try:
-            st = _lstat(item)
+            entry = _entry(_lstat(item), item.path)
         except OSError as e:
             unit.errors.append((child, e.strerror or str(e)))
             continue
-        entry = _entry(st, item.path)
         if entry is None:
             out.special += 1
             continue

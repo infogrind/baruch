@@ -8,12 +8,14 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from baruch import cache, names, planner, records, stale, style
 from baruch.cache import CacheError, DriveCache
-from baruch.config import MARKER, Config, ConfigError, check, describe, load
+from baruch.config import MARKER, NAME, Config, ConfigError, check, describe, load
 from baruch.context import Context
 from baruch.drives import (
     BARUCH_DIR,
@@ -44,7 +46,7 @@ from baruch.render import (
 )
 from baruch.render import text as plain_text
 from baruch.restore import script as restore_script
-from baruch.rsync import DriveError, DriveGone, RsyncError, check_rsync, run_rsync
+from baruch.rsync import DriveError, DriveGone, RsyncError, check_rsync
 from baruch.scan import FILE, DriveScan, Progress, TreeScan, scan_drive, scan_tree
 from baruch.sizes import count, human
 from baruch.starter import STARTER
@@ -163,6 +165,15 @@ def lock(ctx: Context, store: Store) -> None:
             "…); try again when it's done."
         )
     ctx.locks.append(store)
+
+
+def usable_rsync(ctx: Context) -> str:
+    try:
+        rsync = ctx.host.rsync()
+        check_rsync(rsync)
+    except (RsyncError, FileNotFoundError) as e:
+        raise Fail(str(e)) from None
+    return rsync
 
 
 def need_terminal(ctx: Context, what: str) -> None:
@@ -366,11 +377,7 @@ def _read_scan_state(ctx: Context) -> dict:
 def _save_stale(ctx: Context, drive: str, items: list[stale.Item]) -> None:
     from baruch.registry import write_atomic
 
-    path = ctx.state_dir / "stale.json"
-    try:
-        doc = json.loads(path.read_text())
-    except (FileNotFoundError, ValueError):
-        doc = {}
+    doc = _read_stale_doc(ctx)
     doc[drive] = [
         {
             "path": names.escape(i.path),
@@ -381,14 +388,26 @@ def _save_stale(ctx: Context, drive: str, items: list[stale.Item]) -> None:
         }
         for i in items
     ]
-    write_atomic(path, json.dumps(doc))
+    write_atomic(ctx.state_dir / "stale.json", json.dumps(doc))
+
+
+def _drop_stale(ctx: Context, drive: str) -> None:
+    from baruch.registry import write_atomic
+
+    doc = _read_stale_doc(ctx)
+    if doc.pop(drive, None) is not None:
+        write_atomic(ctx.state_dir / "stale.json", json.dumps(doc))
+
+
+def _read_stale_doc(ctx: Context) -> dict:
+    try:
+        return json.loads((ctx.state_dir / "stale.json").read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
 
 
 def _read_stale(ctx: Context) -> dict:
-    try:
-        doc = json.loads((ctx.state_dir / "stale.json").read_text())
-    except (FileNotFoundError, ValueError):
-        return {}
+    doc = _read_stale_doc(ctx)
     return {
         d: [{**i, "path": names.unescape(i["path"])} for i in items]
         for d, items in doc.items()
@@ -513,11 +532,7 @@ def cmd_run(ctx: Context, args) -> int:
     reg = get_registry(store)
     d = choose_drive(ctx, out, reg, args.drive)
     assert d.name  # a usable drive is registered
-    rsync = ctx.host.rsync()
-    try:
-        check_rsync(rsync)
-    except RsyncError as e:
-        raise Fail(str(e)) from None
+    rsync = usable_rsync(ctx)
     now = ctx.host.now()
     recs, disk = read_drive(config, d, out)
     capacity, free = ctx.host.disk_usage(d.path)
@@ -580,26 +595,21 @@ def _execute(ctx, out, config, config_text, reg, store, state, plan, nas, rsync,
     for unit, msg in plan.unreadable:
         if reg.homes.get(unit) == d.name:
             left_out[unit] = f"can't be read on the NAS: {msg}"
+    for rule, tree in nas.items():
+        if tree is not None and tree.root_error:
+            left_out[f"rule {rule}"] = f"can't be read on the NAS: {tree.root_error}"
+    for op in plan.ops:
+        if op.drive_errors:
+            left_out[op.unit] = "a folder on the drive can't be read"
     messages: list[str] = []
-
-    # Units with nothing to copy or delete: just a new record, all at once.
-    quiet = [op for op in plan.ops if not op.has_changes]
-    if quiet:
-        now = ctx.host.now()
-        ensure_mounted(ctx.host, d)
-        for op in quiet:
-            result = ERRORS if op.errors else OK
-            rec = Record(now, now, result)
-            state.records[op.unit] = rec
-            state.cache.records[op.unit] = rec
-        state.save_records()
-        state.save_cache()
+    finished_units: set[str] = set()
 
     busy = [op for op in plan.ops if op.has_changes]
     current = None
     total = sum(op.write_bytes for op in busy)  # less what's skipped
     done = 0
     try:
+        _quiet_records(ctx, state, plan)
         for i, op in enumerate(busy, 1):
             current = op
             ensure_mounted(ctx.host, d)
@@ -634,8 +644,7 @@ def _execute(ctx, out, config, config_text, reg, store, state, plan, nas, rsync,
             for m in op.messages + op.errors:
                 out(f"  {names.display(m)}")
             messages.extend(f"{op.unit}: {m}" for m in op.messages + op.errors)
-            if any("(on the drive)" in e for e in op.errors):
-                left_out[op.unit] = "a folder on the drive can't be read"
+            finished_units.add(op.unit)
             current = None
     except KeyboardInterrupt:
         out(
@@ -655,9 +664,10 @@ def _execute(ctx, out, config, config_text, reg, store, state, plan, nas, rsync,
         code = 1
     if current is not None:
         left_out[current.unit] = "interrupted"
-        idx = busy.index(current)
-        for op in busy[idx + 1 :]:
-            left_out.setdefault(op.unit, "not reached (the run stopped)")
+    if code:
+        for op in busy:
+            if op.unit not in finished_units:
+                left_out.setdefault(op.unit, "not reached (the run stopped)")
 
     now = ctx.host.now()
     entry = reg.drives[d.name]
@@ -687,6 +697,28 @@ def _execute(ctx, out, config, config_text, reg, store, state, plan, nas, rsync,
     return code
 
 
+def _quiet_records(ctx: Context, state: DriveState, plan: planner.Plan) -> None:
+    """Units with nothing to copy or delete: just a new record, all at once.
+    Units whose folder on the drive can't be read: their copy no longer counts
+    as synced without errors."""
+    now = ctx.host.now()
+    new = {
+        op.unit: Record(now, now, ERRORS if op.errors else OK)
+        for op in plan.ops
+        if not op.has_changes
+    }
+    for unit in plan.unreadable_here:
+        old = state.records.get(unit)
+        if old is not None and old.complete:
+            new[unit] = Record(old.started, old.synced, ERRORS)
+    if new:
+        ensure_mounted(ctx.host, state.docked)
+        state.records.update(new)
+        state.save_records()
+        state.cache.records.update(new)
+        state.save_cache()
+
+
 # status
 
 
@@ -709,7 +741,7 @@ def unit_states(reg, config, caches, scan_state) -> dict[str, str]:
         else:
             states[unit] = "in place"
     for unit, _ in scan_state.get("unplaced", []):
-        states[unit] = "unplaced"
+        states.setdefault(unit, "unplaced")  # placed since, by `move set`
     return states
 
 
@@ -794,6 +826,9 @@ def cmd_status(ctx: Context, args) -> int:
         for u, s in sorted(attention.items()):
             home = reg.homes.get(u)
             where = f" (home {home})" if home and s == "copy pending" else ""
+            if s == "gone":
+                on = [d for d, c in sorted(caches.items()) if c.has_data(u)]
+                where = "".join(f"; `baruch prune {d}` removes its data" for d in on)
             out(style.unit(f"  {names.display(u)}", f": {s}{where}", style.CHANGE))
     nowhere = [
         u
@@ -938,6 +973,8 @@ def cmd_register(ctx: Context, args) -> int:
     lock(ctx, store)
     reg = get_registry(store)
     name = args.name
+    if not NAME.fullmatch(name):
+        raise Fail(f"{name!r}: drive names may only use A-Z a-z 0-9 _ -")
     found = [d for d in docked(ctx.host, reg) if not d.usable]
     registered = [d for d in docked(ctx.host, reg) if d.usable]
     if not found:
@@ -1039,25 +1076,35 @@ def cmd_forget(ctx: Context, args) -> int:
     name = args.name
     if name not in reg.drives:
         raise Fail(f"{name} isn't registered.")
-    caches = load_caches(store, reg)
+    caches = load_caches(store, reg, out)
     mine = caches.get(name)
-    losing = []
     if mine is not None:
-        for unit in mine.records:
-            if not mine.complete(unit):
-                continue
-            if not any(c.complete(unit) for n, c in caches.items() if n != name):
-                losing.append(unit)
-    if losing:
+        here = [unit for unit in mine.records if mine.complete(unit)]
+    else:
         out(
-            f"After this, {count(len(losing), 'unit')} "
-            f"{'has' if len(losing) == 1 else 'have'} no backup (no complete copy):"
+            f"WARNING: Baruch doesn't know what's on {name}: its cache on the NAS is "
+            "missing or can't be read."
+        )
+        here = [unit for unit, home in reg.homes.items() if home == name]
+    losing = [
+        unit
+        for unit in here
+        if not any(c.complete(unit) for n, c in caches.items() if n != name)
+    ]
+    if losing:
+        has = "has" if len(losing) == 1 else "have"
+        out(
+            f"After this, {count(len(losing), 'unit')} {has} no backup (no complete "
+            "copy):"
+            if mine is not None
+            else f"{count(len(losing), 'unit')} with home {name} {has} no complete "
+            "copy on another drive:"
         )
         for u in sorted(losing)[:50]:
             out(f"  {names.display(u)}")
         if len(losing) > 50:
             out(f"  … {len(losing) - 50} more")
-    else:
+    elif mine is not None:
         out("No unit would be left without a complete copy.")
     if not out.ask(
         f"Forget {name}? Its data no longer counts, and its label becomes invalid."
@@ -1068,6 +1115,7 @@ def cmd_forget(ctx: Context, args) -> int:
     del reg.drives[name]
     store.save(reg)
     cache.remove(store.cache_dir, name)
+    _drop_stale(ctx, name)
     out(f"Forgot {name}. Units whose home it is stay copy pending until a new disk")
     out(f"is registered as {name}, or until you remove it from the config.")
     return 0
@@ -1133,52 +1181,39 @@ def cmd_prune(ctx: Context, args) -> int:
             lines.append(
                 f"    rm -rf -- {names.display(shlex.quote(str(d.path / i.path)))}"
             )
+    if prune:
+        lines += _prune_summary(d.name, prune)
     log.write_text(plain_text(lines), encoding="utf-8")
     out.lines(lines)
     if not prune:
         out("Nothing to prune.")
         end_writes(ctx, out, config, config_text, reg, store, state, nas, now)
         return 0
-    only_files = sum(i.only_files for i in prune)
-    only_bytes = sum(i.only_bytes for i in prune)
-    out("")
-    out(
-        f"Deletions on {d.name} ({count(len(prune), 'unit')}, "
-        f"{human(sum(i.size for i in prune))}):"
-    )
-    for i in prune:
-        out(f"  {names.display(i.path)}: {count(i.files, 'file')}")
-    if only_files:
-        out(
-            f"WARNING: {count(len(prune), 'unit')}: {count(only_files, 'file')}, "
-            f"{human(only_bytes)} "
-            "exist on no other drive and not on the NAS"
-        )
     if not out.ask("Delete them?"):
+        _append(log, "answered n: nothing changed")
         out("Nothing changed.")
         return 0
+    _append(log, "answered y")
     deleted = 0
-    for i in prune:
-        assert i.unit  # only stale units are pruned
-        ensure_mounted(ctx.host, d)
-        rule = config.rule(rule_of(i.unit))
-        folder = folder_of(i.unit)
-        if i.kind == stale.GONE and os.path.lexists(rule.source / folder):
-            out(f"{names.display(i.unit)}: back on the NAS, kept")
-            continue
-        clear_unit(state, i.unit)
-        remove_unit(d.path / rule.name, folder)
-        deleted += 1
-        out(f"{names.display(i.path)}: deleted")
-    # Gone units whose data no drive holds any more lose their entry.
-    all_caches = dict(caches) | {d.name: state.cache}
-    for i in prune:
-        if (
-            i.unit
-            and i.kind == stale.GONE
-            and not any(c.has_data(i.unit) for c in all_caches.values())
-        ):
-            reg.homes.pop(i.unit, None)
+    failed = None
+    try:
+        for i in prune:
+            assert i.unit  # only stale units are pruned
+            ensure_mounted(ctx.host, d)
+            rule = config.rule(rule_of(i.unit))
+            folder = folder_of(i.unit)
+            if i.kind == stale.GONE and _is_folder(rule.source / folder):
+                out(f"{names.display(i.unit)}: back on the NAS, kept")
+                continue
+            clear_unit(state, i.unit)
+            remove_unit(d.path / rule.name, folder, config.settings.exclude)
+            deleted += 1
+            out(f"{names.display(i.path)}: deleted")
+    except (DriveGone, DriveError, OSError) as e:
+        failed = f"{e}\nStopped: deleted {count(deleted, 'unit')}."
+        _append(log, failed)
+        if not still_there(ctx.host, d):
+            raise Fail(failed) from None
     recs_now, disk_now = (
         records.read(d.path),
         scan_drive(
@@ -1188,10 +1223,51 @@ def cmd_prune(ctx: Context, args) -> int:
     out.clear()
     state.records, state.cache.contents = recs_now, disk_now
     state.cache.records = dict(recs_now)
+    # Gone units whose data no drive holds any more lose their entry.
+    all_caches = dict(caches) | {d.name: state.cache}
+    for i in prune:
+        if (
+            i.unit
+            and i.kind == stale.GONE
+            and not any(c.has_data(i.unit) for c in all_caches.values())
+        ):
+            reg.homes.pop(i.unit, None)
     end_writes(ctx, out, config, config_text, reg, store, state, nas, ctx.host.now())
+    if failed:
+        raise Fail(failed)
     _append(log, f"deleted {count(deleted, 'unit')}")
     out(f"Deleted {count(deleted, 'unit')}.")
     return 0
+
+
+def _prune_summary(drive: str, prune: list[stale.Item]) -> list[str]:
+    """What's right above the question."""
+    lines = [
+        "",
+        f"Deletions on {drive} ({count(len(prune), 'unit')}, "
+        f"{human(sum(i.size for i in prune))}):",
+    ]
+    for i in prune:
+        lines.append(f"  {names.display(i.path)}: {count(i.files, 'file')}")
+    only = [i for i in prune if i.only_files]
+    if only:
+        lines.append(
+            f"WARNING: {count(len(only), 'unit')}: "
+            f"{count(sum(i.only_files for i in only), 'file')}, "
+            f"{human(sum(i.only_bytes for i in only))} exist on no other drive"
+        )
+    return lines
+
+
+def _is_folder(path: Path) -> bool:
+    """Is a gone unit's folder back? A file or link of its name isn't it. If
+    that can't be told, it counts as back: nothing is deleted."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
 
 
 def _where_else(i: stale.Item) -> str:
@@ -1221,32 +1297,84 @@ def _hash(path: Path, read=None) -> str:
     return h.hexdigest()
 
 
-def _check_file(d, rule, rel, e, unit, reading, changed, read_errors, unclear):
+@dataclass
+class Findings:
+    """What a verify found."""
+
+    read_errors: dict[str, list[str]] = field(default_factory=dict)  # unit -> rels
+    changed: list[str] = field(default_factory=list)
+    unclear: list[tuple[Path, Path]] = field(default_factory=list)
+    not_compared: list[str] = field(default_factory=list)  # and why
+
+    def lines(self, drive: str) -> list[str]:
+        out: list[str] = []
+        if self.changed:
+            out.append(
+                f"{count(len(self.changed), 'file')} changed on the NAS since the "
+                "last sync, or missing on the drive (the next run takes care of "
+                "them):"
+            )
+            out += [f"  {names.display(rel)}" for rel in self.changed]
+        if self.not_compared:
+            out.append("Not compared, can't be read on the NAS:")
+            out += [f"  {names.display(what)}" for what in self.not_compared]
+        if self.unclear:
+            out.append(
+                f"{count(len(self.unclear), 'file')} "
+                f"{'differs' if len(self.unclear) == 1 else 'differ'} with the same "
+                "size and time; it's unknown which side is right. Decide each one:"
+            )
+        for nas_file, drive_file in self.unclear:
+            out.append(f"  {names.display(str(nas_file))}")
+            nas_q = names.display(shlex.quote(str(nas_file)))
+            drive_q = names.display(shlex.quote(str(drive_file)))
+            out.append(f"    NAS → drive: rsync -a {nas_q} {drive_q}")
+            out.append(f"    drive → NAS: rsync -a {drive_q} {nas_q}")
+        if self.read_errors:
+            out.append(f"{count(self.unreadable, 'file')} can't be read on {drive}:")
+            for unit, rels in sorted(self.read_errors.items()):
+                out += [f"  {names.display(rule_of(unit) + '/' + r)}" for r in rels]
+            out.append(
+                "Read errors are a sign the drive is failing; consider replacing it."
+            )
+        return out or [f"All files compared on {drive} match the NAS."]
+
+    @property
+    def unreadable(self) -> int:
+        return sum(len(v) for v in self.read_errors.values())
+
+
+def _check_file(d, rule, rel, e, unit, reading, found: Findings) -> None:
     """One file of a unit: the same on the drive as on the NAS?"""
     drive_file = d.path / rule.name / rel
     nas_file = rule.source / rel
     try:
         st = os.lstat(drive_file)
     except (FileNotFoundError, NotADirectoryError):
-        changed.append(f"{rule.name}/{rel}")
+        found.changed.append(f"{rule.name}/{rel}")
         return
     except OSError:
-        read_errors.setdefault(unit, []).append(rel)
+        found.read_errors.setdefault(unit, []).append(rel)
         return
-    if st.st_size != e.size or int(st.st_mtime) != e.mtime:
-        changed.append(f"{rule.name}/{rel}")
+    same = st.st_size == e.size and int(st.st_mtime) == e.mtime
+    if not same or not stat.S_ISREG(st.st_mode):
+        found.changed.append(f"{rule.name}/{rel}")
         return
     try:
         drive_hash = _hash(drive_file, reading)
     except OSError:
-        read_errors.setdefault(unit, []).append(rel)
+        found.read_errors.setdefault(unit, []).append(rel)
         return
     try:
         nas_hash = _hash(nas_file, reading)
-    except OSError:
+    except FileNotFoundError:  # deleted meanwhile
+        found.changed.append(f"{rule.name}/{rel}")
+        return
+    except OSError as err:
+        found.not_compared.append(f"{rule.name}/{rel}: {err.strerror or err}")
         return
     if drive_hash != nas_hash:
-        unclear.append((nas_file, drive_file))
+        found.unclear.append((nas_file, drive_file))
 
 
 def cmd_verify(ctx: Context, args) -> int:
@@ -1262,9 +1390,15 @@ def cmd_verify(ctx: Context, args) -> int:
     recs, disk = read_drive(config, d, out)
     state = drive_state(ctx, config, store, d, recs, disk, now)
     nas = scan_nas(config, out)
-    read_errors: dict[str, list[str]] = {}  # unit -> rels
-    changed: list[str] = []
-    unclear: list[tuple[Path, Path]] = []
+    found = Findings()
+    for rule in config.rules:
+        tree = nas.get(rule.name)
+        if d.name not in rule.drives:
+            continue
+        if tree is None:
+            found.not_compared.append(f"rule {rule.name}: marker missing ({MARKER})")
+        elif tree.root_error:
+            found.not_compared.append(f"rule {rule.name}: {tree.root_error}")
     checks = []  # (unit, rule, the unit on the NAS)
     for unit in sorted(u for u, h in reg.homes.items() if h == d.name):
         rec = recs.get(unit)
@@ -1277,6 +1411,7 @@ def cmd_verify(ctx: Context, args) -> int:
         nu = scan.units.get(folder_of(unit))
         if nu is not None:
             checks.append((unit, rule, nu))
+            found.not_compared += [f"{rule.name}/{p}: {m}" for p, m in nu.errors]
     total = sum(e.size for _, _, nu in checks for e in nu.entries.values())
     files = sum(1 for _, _, nu in checks for e in nu.entries.values() if e.kind == FILE)
     done = 0  # bytes read, on both sides
@@ -1295,73 +1430,76 @@ def cmd_verify(ctx: Context, args) -> int:
             if e.kind != FILE:
                 continue
             before = done
-            _check_file(d, rule, rel, e, unit, reading, changed, read_errors, unclear)
+            _check_file(d, rule, rel, e, unit, reading, found)
             done = before + 2 * e.size  # whatever was read
-    out(
+    ensure_mounted(ctx.host, d)  # else everything just looks missing
+    lines = [
         Line(
             f"Verified {count(len(checks), 'unit')}, {count(files, 'file')}, "
             f"{human(total)}",
             style.OK,
-        )
-    )
-
-    if changed:
-        out(
-            f"{count(len(changed), 'file')} changed on the NAS since the last sync "
-            "(normal; "
-            "the next run takes care of them):"
-        )
-        for rel in changed:
-            out(f"  {names.display(rel)}")
-    if unclear:
-        out(
-            f"{count(len(unclear), 'file')} "
-            f"{'differs' if len(unclear) == 1 else 'differ'} "
-            "with the same size and time; it's unknown "
-            "which side is right. Decide each one:"
-        )
-        for nas_file, drive_file in unclear:
-            out(f"  {names.display(str(nas_file))}")
-            nas_q = names.display(shlex.quote(str(nas_file)))
-            drive_q = names.display(shlex.quote(str(drive_file)))
-            out(f"    NAS → drive: rsync -a {nas_q} {drive_q}")
-            out(f"    drive → NAS: rsync -a {drive_q} {nas_q}")
-    n = sum(len(v) for v in read_errors.values())
-    if read_errors:
-        out(f"{count(n, 'file')} can't be read on {d.name}:")
-        for unit, rels in sorted(read_errors.items()):
-            for rel in rels:
-                out(f"  {names.display(rule_of(unit) + '/' + rel)}")
-        out("Read errors are a sign the drive is failing; consider replacing it.")
-        need_terminal(ctx, "verify")
-        if out.ask(f"copy these {n} unreadable files again from the NAS?"):
-            rsync = ctx.host.rsync()
-            for unit, rels in sorted(read_errors.items()):
-                ensure_mounted(ctx.host, d)
-                old = state.records[unit]
-                start_unit(state, unit, ctx.host.now())
-                rule = config.rule(rule_of(unit))
-                code, err = run_rsync(
-                    rsync,
-                    rule.source,
-                    d.path / rule.name,
-                    rels,
-                    d.path / BARUCH_DIR / "partial",
-                )
-                if code != 0:
-                    out(err)
-                # A re-copy isn't a sync: `synced` and the result stay as they were.
-                state.records[unit] = Record(
-                    state.records[unit].started, old.synced, old.result
-                )
-                state.save_records()
-                state.cache.set_unit(unit, state.records[unit], state.rescan(unit))
-                state.save_cache()
-            out("Copied again.")
-    if not (changed or unclear or read_errors):
-        out(f"All files of {d.name}'s home units match the NAS.")
+        ),
+        *found.lines(d.name),
+    ]
+    # It can take a day: everything is saved before the question.
+    log = new_log(ctx, f"verify-{d.name}")
+    log.write_text(plain_text(lines), encoding="utf-8")
+    out.lines(lines)
+    out(f"Log file: {log}")
     entry = reg.drives[d.name]
     entry.last_verify = ctx.host.now()
-    entry.read_errors = n
+    entry.read_errors = found.unreadable
     end_writes(ctx, out, config, config_text, reg, store, state, nas, ctx.host.now())
+    if not found.read_errors:
+        return 0
+    if not ctx.interactive:
+        out("To copy the unreadable files again, run it in a terminal.")
+        return 1
+    if not out.ask(
+        f"copy these {found.unreadable} unreadable files again from the NAS?"
+    ):
+        _append(log, "answered n: nothing copied")
+        return 0
+    failed = _copy_again(ctx, out, config, state, found.read_errors)
+    _append(log, failed or "answered y: copied again")
+    end_writes(ctx, out, config, config_text, reg, store, state, nas, ctx.host.now())
+    if failed:
+        raise Fail(failed)
+    out("Copied again.")
     return 0
+
+
+def _copy_again(ctx, out, config, state, read_errors) -> str | None:
+    """Verify's re-copy of unreadable files. Returns what went wrong. It isn't a
+    sync: `synced` stays as it was, and so does the result if it worked."""
+    rsync = usable_rsync(ctx)
+    problems = []
+    unit = ""
+    try:
+        for unit, rels in sorted(read_errors.items()):
+            ensure_mounted(ctx.host, state.docked)
+            old = state.records[unit]
+            started = start_unit(state, unit, ctx.host.now()).started
+            rule = config.rule(rule_of(unit))
+            op = planner.UnitOp(
+                unit, rule.name, planner.SYNC, planner.G_EXISTING, 0, changed=rels
+            )
+            result = sync_unit(op, state.root, rule.source, rsync)
+            for m in op.messages:
+                out(f"  {names.display(m)}")
+            if result == ERRORS:
+                problems.append(f"{names.display(unit)}: not everything was copied")
+            else:
+                result = old.result
+            ensure_mounted(ctx.host, state.docked)
+            rec = Record(started, old.synced, result)
+            state.records[unit] = rec
+            state.save_records()
+            state.cache.set_unit(unit, rec, state.rescan(unit))
+            state.save_cache()
+    except (DriveGone, DriveError, RsyncError, OSError) as e:
+        problems.append(
+            f"{names.display(unit)}: {e}\nStopped: this unit stays incomplete; the "
+            "next run finishes it."
+        )
+    return "\n".join(problems) or None

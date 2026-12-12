@@ -322,7 +322,7 @@ drive:
   under them is deleted on the drive, and a unit whose folder can't be read is
   shown as *unreadable*, never gone.
 - **Read errors on the drive:** folders on the drive that can't be read are
-  reported and left alone; the run then exits non-zero.
+  reported and left alone; the run then exits non-zero and isn't complete.
 
 Only a run with neither file operations nor registry changes skips the
 question.
@@ -395,15 +395,16 @@ units gone on the NAS, and unexplained data.
 
 Homes never change on their own, so new seasons of a show land on the drive
 that already holds it. When a drive's free space reaches its reserve, it takes
-no new units. When existing units grow into the reserve, the end of each run and
-`baruch status` show how much of the reserve is used, the drive's largest
-units, and the room on the other drives of their rules:
+no new units. When existing units grow into the reserve, the end of each run on
+the drive shows how much of the reserve is used, the drive's largest units, and
+the room on the other drives of their rules (`baruch status` shows only how much
+is used):
 
 ```text
 BK-6A: existing units have grown into the reserve: 212 GiB of 559 GiB used.
   Largest units on BK-6A:
     tv/The Wire     410 GiB   changed 2026-11-02
-    tv/Lost         380 GiB   unchanged since 2025-03
+    tv/Lost         380 GiB   changed 2025-03-14
   Room above reserve in rule tv: BK-6B 340 GiB, BK-20A 1.2 TiB
   To move one: baruch move set UNIT --to DRIVE
 ```
@@ -429,9 +430,10 @@ ones can go to BK-X.
 
 A new unit gets its home right away, the first drive in its list with room, even
 if that drive isn't docked. If that drive hasn't been docked for longer than
-`stale_after`, the plan and the status say so ("12 units copy pending on BK-6A,
-last docked …"), with the `move set` command that gives them the docked drive
-instead.
+`stale_after`, the plan says so ("12 units copy pending on BK-6A, last docked
+…"), with the `move set` command that gives them the docked drive instead.
+`baruch status` lists each of these units with its home, and the drives that
+haven't been docked for that long.
 
 ### A unit that fits nowhere
 
@@ -501,8 +503,8 @@ by itself.
 
 1. You notice: a run stops with read or write errors, the drive isn't recognised
    any more, or the status shows it hasn't been docked for a long time.
-1. `baruch drive forget BK-6A`. It first shows what would then exist only on the
-   NAS ("61 shows, 4.5 TiB have no backup") and asks y/n. Then Baruch drops
+1. `baruch drive forget BK-6A`. It first lists what would then exist only on the
+   NAS ("After this, 61 units have no backup") and asks y/n. Then Baruch drops
    the drive's entry and its cache, and its label becomes invalid.
 1. Either **replace it:** prepare a new disk and `baruch drive register BK-6A`.
    It takes over the name, so the configuration stays the same, and all of
@@ -588,7 +590,8 @@ that were only on a forgotten drive are reported as on no drive.
    synced. Units go to the rule's source as configured when the script
    was written; the rule holding Baruch's own files goes
    first. Everything else on the drive is only listed, with the command to
-   restore it by hand if you need it: units whose last sync didn't finish (an
+   restore it by hand if you need it (except where no rule says where it
+   belongs): units whose last sync didn't finish (an
    older complete copy may be on another drive), units for the second pass
    (below), units gone on the NAS, older
    copies whose home has a newer copy synced without errors, home units with data
@@ -651,15 +654,18 @@ baruch verify
 ```
 
 This reads every file of the docked drive's home units, compares checksums with the
-NAS, and reports three kinds of mismatch:
+NAS (symlinks aren't compared), and reports:
 
 - **Read errors on the drive**, including files or folders it can't open: here
   Baruch offers its only fix, "copy these N unreadable files again from the
   NAS? y/n". This doesn't count as a new sync: the unit keeps its last sync
-  time, since files changed on the NAS aren't copied. The count is kept, and `baruch status` then recommends replacing
+  time, since files changed on the NAS aren't copied. If the copy fails, the unit stays incomplete. The count is kept, and `baruch status` then recommends replacing
   the drive.
-- **Changed on the NAS since the last sync:** normal; the next run takes care of
-  them.
+- **Changed on the NAS since the last sync, or missing on the drive:** the next
+  run takes care of them. Baruch can't tell the two apart, so if you know you
+  didn't add or change a file, its copy got lost on the drive.
+- **Not compared:** files that can't be read on the NAS, and rules whose marker
+  is missing.
 - **Same size and time, different content:** Baruch can't tell which side is
   right. It lists both paths and the commands to copy in either direction
   (quoted, safe to paste), and you decide each one.
@@ -668,7 +674,9 @@ A full verify reads all of the drive's home units: ~16–25 hours for 8.3 TiB.
 On a terminal a status line shows how far it is
 (`Verifying [12/870] tv/The Wire  48.2 GiB of 9.1 TiB`); at the end, a line
 says what was compared (`Verified 870 units, 412003 files, 9.1 TiB`). The
-status shows each drive's last verify.
+status shows each drive's last verify. The results are saved, also to a log
+file, before the question about read errors, so nothing is lost if you aren't
+there to answer.
 
 ### Losing Baruch's state
 
@@ -720,7 +728,7 @@ be told apart.
 
 | Key | Section | Meaning |
 | --- | --- | --- |
-| `exclude` | `settings` | Names or `*` patterns (`@eaDir`, `*.tmp`), matched against every file and folder name at any depth, in all rules. There are no per-rule excludes. Matching files inside a unit are deleted from its drive by its next sync. |
+| `exclude` | `settings` | Names or `*` patterns (`@eaDir`, `*.tmp`), matched against every file and folder name at any depth, in all rules. Never against paths, so a pattern with `/` is refused. There are no per-rule excludes. Matching files inside a unit are deleted from its drive by its next sync. |
 | `stale_after` | `settings` | `status` flags drives not docked for longer than this (e.g. `30d`), and units copy pending on them |
 | `warn_changed_files` | `settings` | Warning if more than this share of the drive's files would be overwritten or deleted |
 | `warn_changed_bytes` | `settings` | The same for bytes |
@@ -730,13 +738,16 @@ be told apart.
 | `source` | `rules` | Source folder; must contain `.backup-source` |
 | `drives` | `rules` | Ordered list of drives, most preferred first; each unit goes to one of them. Not empty, no drive twice. |
 
-A registered drive that isn't listed under `drives` takes no units.
+A registered drive that isn't listed under `drives` takes no units. Drive names
+may only use `A–Z a–z 0–9 _ -`.
 
 ## Command reference
 
 `run`, `prune`, `drive forget`, `drive register --force`, the takeover in
 `drive register`, and `verify`'s re-copy show what they'll do and ask y/n
-first, and refuse to run without a terminal; `move set` changes only the registry
+first, and refuse to run without a terminal (`run --dry-run` works without one,
+and `verify` too: it only can't offer the re-copy, and exits with 1 if there
+are read errors); `move set` changes only the registry
 and takes effect at once. There's no `--yes`. Exit code 0 means success (also with warnings); anything else means an
 error.
 
@@ -790,14 +801,13 @@ attention:
 
 - units that are unplaced, copy pending, incomplete, synced with errors, gone
   (with the `prune` that removes their data), or without any complete backup;
-- drives growing into their reserve, with their largest units;
+- drives growing into their reserve;
 - stale data per drive: what `prune` would remove, and what it would keep and
   why;
 - unexplained data per drive (`prune` with that drive docked shows the `rm`
   command);
 - drives no longer configured that still hold data;
-- drives not docked for longer than `stale_after`, and units copy pending on
-  them;
+- drives not docked for longer than `stale_after`;
 - drives whose last verify found read errors, with the recommendation to
   replace them.
 
@@ -845,7 +855,8 @@ and starts its records afresh.
 
 Tells Baruch that the data on this drive no longer counts: it broke, got lost,
 or you just don't want to use it any more. First shows the units that would be
-left without any complete backup and asks y/n; then drops the drive's entry and
+left without any complete backup (if its cache on the NAS is missing, it says
+that it can't know) and asks y/n; then drops the drive's entry and
 its cache, and invalidates its label. It doesn't change the configuration: units whose home
 is this drive stay *copy pending* until a new disk is registered under the name,
 or until you remove the drive from the configuration.
@@ -859,7 +870,9 @@ Deletes stale data on the docked drive, after its own plan and y/n:
   no copy yet", "… synced with errors", "… has an older copy");
 - **units gone on the NAS** (deleted or renamed folders). Right before
   deleting, it checks that the folder is still missing.
-- **units without a home yet** are kept ("`baruch run` places it").
+- **units without a home yet** are kept ("`baruch run` places it");
+- **units that can't be read completely on the drive** are kept too, since
+  Baruch can't say what would be lost.
 
 It's all or nothing. To keep one unit, answer `n`; if it's gone on the NAS by
 mistake, restore its folder there first (then it isn't gone any more) and prune
@@ -871,8 +884,8 @@ doesn't count: it's what the backup is for. A file with the same name, size and
 time anywhere in the same rule counts as backed up, so a renamed folder shows 0
 once its new name has been backed up, and every file until then. The summary
 above
-the question adds them up. Below it, the plan says where Baruch believes the
-other copies are, and when it last saw each of those drives:
+the question adds them up. Below each unit, the plan says where Baruch believes
+the other copies are: the NAS, and other drives with when it last saw them:
 
 ```text
   - tv/Lost: gone on the NAS: 2 files, 20.0 KiB; 0 files only here
@@ -900,7 +913,7 @@ Checks the configuration without a drive: sources exist and have markers, no
 source lies inside another, rules with the same source have no drive in
 common, every drive named in a rule is listed under
 `drives`, no list is empty or names a drive twice, and no exclude matches
-`.backup-source`, `.baruch`, `lost+found` or a rule name.
+`.backup-source`, `.baruch`, `lost+found` or a rule name, or contains a `/`.
 
 ### `baruch init`
 

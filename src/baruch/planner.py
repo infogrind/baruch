@@ -49,6 +49,7 @@ class UnitOp:
     warn_bytes: int = 0
     unrecorded: bool = False  # data here, but no record: "existing folder"
     errors: list[str] = field(default_factory=list)  # the record gets `errors`
+    drive_errors: bool = False  # among them: folders on the drive
     messages: list[str] = field(default_factory=list)  # from rsync, when done
     loss: float = 0.0  # share of its bytes here overwritten or deleted
     placed: bool = False  # got its home in this plan
@@ -88,6 +89,7 @@ class Plan:
     markers_missing: list[str] = field(default_factory=list)
     scan_errors: list[tuple[str, str]] = field(default_factory=list)
     drive_errors: list[tuple[str, str]] = field(default_factory=list)
+    unreadable_here: list[str] = field(default_factory=list)  # units on the drive
     unreadable: list[tuple[str, str]] = field(default_factory=list)
     gone: dict[str, list[str]] = field(default_factory=dict)  # rule -> units
     stale: list[StaleItem] = field(default_factory=list)
@@ -318,6 +320,7 @@ def make_plan(
             for unit, home in homes.items():
                 if home == drive and rule_of(unit) == rule.name:
                     plan.skipped.append((unit, "its rule's folder can't be read"))
+                    plan.unreadable_here.append(unit)
             continue
         if scan.root_error:
             plan.scan_errors.append((rule.name, scan.root_error))
@@ -410,7 +413,10 @@ def make_plan(
         if unit not in plan.rehomed:
             plan.new_homes[unit] = target
         if target != drive:
-            pending[target] = pending.get(target, 0) + nu.size
+            c = caches.get(target)
+            cu = c.unit(unit) if c else None
+            there = cu.size if cu else 0
+            pending[target] = pending.get(target, 0) + max(0, nu.size - there)
             continue
         op = _unit_op(
             plan, unit, nu, disk_unit(unit), records, patterns, own_state, disk
@@ -427,7 +433,10 @@ def make_plan(
             else sim - op.size >= reserve
         )
         if not fits:
-            plan.skipped.append((unit, f"doesn't fit ({_need(op.net, sim)})"))
+            need = (
+                _need(op.net, sim) if op.kind == SYNC else _need(op.size, sim - reserve)
+            )
+            plan.skipped.append((unit, f"doesn't fit ({need})"))
             continue
         sim -= op.net
         plan.ops.append(op)
@@ -462,6 +471,7 @@ def _unit_op(plan, unit, nu, du, records, patterns, own_state, disk):
     if du is not None and du.unreadable:
         plan.drive_errors.append((unit, du.unreadable))
         plan.skipped.append((unit, "its folder on the drive can't be read"))
+        plan.unreadable_here.append(unit)
         return None
     tree = disk.folders.get(rule)
     skip_new: set[str] = set()
@@ -496,6 +506,8 @@ def _unit_op(plan, unit, nu, du, records, patterns, own_state, disk):
     op.errors += [f"{p}: {m}" for p, m in nu.errors if p != nu.name]
     if du is not None:
         op.errors += [f"{p}: {m} (on the drive)" for p, m in du.errors]
+        op.drive_errors = bool(du.errors)
+        plan.drive_errors += [(f"{rule}/{p}", m) for p, m in du.errors]
         if du.size:
             op.loss = op.warn_bytes / du.size
     return op
